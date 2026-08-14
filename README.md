@@ -1,104 +1,76 @@
-# PII Protection Mini Prototype
+# PII Redaction Module
 
-A small local demo showing the recommended PII protection pipeline from the report in action:
-detect → redact → send to LLM → rehydrate. The left panel is a normal chat; the right panel shows
-each step of the pipeline as it happens, in real time.
+A small (made in less than a day), reusable Python module for detecting and redacting personally identifiable information
+(PII) from text before it reaches an LLM, then rehydrating an LLM's response back to natural
+language afterward. Built once, reused wherever text needs to cross an AI boundary safely — a
+chat prototype and a live presentation-grading tool in this portfolio both use it unchanged.
 
-Everything runs locally. No data leaves your machine at any point: PII detection runs in-process
-(Presidio + spaCy), and the LLM is a local Ollama model reachable only at `localhost:11434`.
+## Context
 
-## What it uses
+This started as a take-home technical exercise comparing PII detection approaches (regex-only,
+smaller NER models, and this configuration) against real test cases. This module packages the
+winning configuration as a reusable component rather than something rebuilt per project.
 
-- **Detection**: Presidio, backed by `en_core_web_trf`, with custom recognizers for phone numbers
-  and Portuguese tax IDs (NIF). This is the configuration the report recommends as the strongest
-  tested option.
-- **LLM**: `llama3.2:3b`, running locally via Ollama.
-- **Backend**: FastAPI, one endpoint (`/chat`) that runs the full pipeline and returns every step.
-- **Frontend**: a single static HTML page, no build step, no framework.
+## What it does
+
+1. **Detect** — runs Presidio (backed by `en_core_web_trf`, the transformer spaCy model) over a
+   block of text, plus two custom recognizers for entity types Presidio doesn't cover out of the
+   box: phone numbers and Portuguese tax IDs (NIF).
+2. **Redact** — replaces each detected entity with a numbered placeholder (`[PERSON_1]`,
+   `[PHONE_NUMBER_1]`, `[NIF_1]`), and keeps a local mapping from placeholder back to the
+   original value. Only the redacted text is safe to send onward.
+3. **Rehydrate** — given any text containing those placeholder tokens (e.g. an LLM's response),
+   swaps them back for the real values. The mapping never leaves the local process.
+
+## API
+
+```python
+from pii_redactor import redact_transcript, rehydrate, get_detector
+
+# Detect + redact a full transcript (list of {"text": ..., ...} chunks)
+result = redact_transcript(chunks)
+# result = {
+#   "original_transcript": "...",
+#   "redacted_transcript": "...",   # safe to send to an LLM
+#   "entities_found": [{"type": "PERSON", "text": "...", "score": 0.85}, ...],
+#   "mapping": {"[PERSON_1]": "..."},  # local only, never send this
+# }
+
+# Later, rehydrate an LLM's response using that mapping
+final_text = rehydrate(llm_output, result["mapping"])
+```
+
+`redact_transcript` operates on the **full joined text**, not chunk-by-chunk — an entity split
+across a chunk boundary (e.g. a name spoken across two transcription segments) is still caught
+correctly this way. The underlying detector (`get_detector()`) is a lazy singleton, since loading
+`en_core_web_trf` is slow — it's loaded once and reused across calls.
 
 ## Requirements
 
 - Python 3.10+
-- [Ollama](https://ollama.com/download) installed
 - ~2GB free disk space for the `en_core_web_trf` model
 
-## Setup
-
-**1. Install Ollama and pull the model** (skip if already done):
-
 ```bash
-ollama pull llama3.2:3b
-```
-
-**2. Create a folder and add the two project files** (`app.py` and `index.html`, provided
-alongside this README):
-
-```bash
-mkdir -p pii-prototype
-cd pii-prototype
-# place app.py and index.html here
-```
-
-**3. Install Python dependencies:**
-
-```bash
-pip install fastapi uvicorn presidio-analyzer presidio-anonymizer spacy ollama
-```
-
-**4. Download the spaCy model** (this is a larger download, transformer-based, give it a few
-minutes):
-
-```bash
+pip install presidio-analyzer presidio-anonymizer spacy
 python -m spacy download en_core_web_trf
 ```
 
-## Running it
+## Why `en_core_web_trf` over the default
 
-**Start Ollama's server** (leave this running in its own terminal tab):
+Presidio's default NER backend (`en_core_web_lg`) is faster and lighter, but less accurate on
+entity boundaries and less reliable on non-standard phrasing. The transformer model
+(`en_core_web_trf`) trades startup time and memory for materially better detection — worth it
+here since this runs once per session, not per token.
 
-```bash
-ollama serve
+## Custom recognizers
+
+Presidio doesn't ship phone number or Portuguese NIF detection by default:
+
+```python
+nif_pattern = Pattern(name="nif_pattern", regex=r"\b[1-3]\d{8}\b", score=0.75)
+phone_pattern = Pattern(name="pt_phone_pattern",
+                         regex=r"\b(?:\+351\s?)?9\d{2}[\s.-]?\d{3}[\s.-]?\d{3}\b", score=0.85)
 ```
 
-**Start the backend** (in a second terminal tab, from inside the `pii-prototype` folder):
-
-```bash
-uvicorn app:app --reload --port 8000
-```
-
-Confirm it's up by visiting `http://localhost:8000/` in a browser — you should see:
-```json
-{"status": "PII prototype backend running locally"}
-```
-
-**Open the frontend:**
-
-```bash
-open index.html
-```
-
-(On Windows: just double-click `index.html`, or open it via your browser's File > Open.)
-
-## Using it
-
-Type a message containing some fake personal information, for example:
-
-> Hi, my name is Tomas Silva, my email is tomas@example.com, call me at 912 345 678
-
-Watch the right-hand panel populate as the pipeline runs:
-
-1. **Detection** — which entities were found, their type, and confidence score
-2. **Redacted** — the placeholder-substituted text that's actually sent to the LLM
-3. **LLM response** — what the model replies with, having never seen the real values
-4. **Rehydrated** — the final response with placeholders swapped back for real values
-5. **Mapping table** — the local-only lookup between placeholders and real values, never sent
-   anywhere
-
-## Troubleshooting
-
-- **"Error: could not reach backend"** — make sure `uvicorn` is still running on port 8000.
-- **Ollama connection errors** — make sure `ollama serve` is running in a separate terminal.
-- **spaCy model not found** — re-run `python -m spacy download en_core_web_trf` and confirm it
-  completes without errors.
-- **Port 8000 already in use** — run `uvicorn app:app --reload --port 8001` instead, and update
-  `API_URL` at the top of the `<script>` block in `index.html` to match.
+Both are registered as `PatternRecognizer`s with context keywords (`"nif"`, `"tax id"`, `"phone"`,
+`"telemóvel"`, etc.) to improve match confidence when those words appear nearby.
